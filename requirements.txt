@@ -1,0 +1,4 @@
+httpx[socks]>=0.28
+rich>=13.7
+telethon>=1.42
+python-socks[asyncio]>=2.4
