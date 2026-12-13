@@ -424,7 +424,7 @@ class RecheckDashboard:
                     Text(ICON.get(item.status, "·"), style=st),
                     Text("@" + item.username, style=st),
                     Text(LABEL.get(item.status, item.status.value), style=st),
-                    Text(_describe_reason(item), style="grey75"),
+                    Text(_describe_reason(item), style="grey74"),
                 )
 
         inner = Group(header, Rule(style="grey27"), stats, Rule(style="grey27"), feed)

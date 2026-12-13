@@ -136,7 +136,7 @@ def menu_search(config: dict) -> list[str]:
     table = Table(box=box.ROUNDED, border_style="grey35", show_header=True, header_style="bold grey70")
     table.add_column("№", justify="right", style="bold cyan")
     table.add_column("Режим", style="bold white")
-    table.add_column("Описание", style="grey75")
+    table.add_column("Описание", style="grey74")
     table.add_column("Примеры", style="green")
     for key, (mode_name, title, examples) in MODE_CHOICES.items():
         table.add_row(key, mode_name, title, examples)

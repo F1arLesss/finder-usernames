@@ -484,10 +484,12 @@ async def _authorize_async(
                     await client.sign_in(phone=phone, code=code)
                     break
                 except errors.SessionPasswordNeededError:
+                    console.print(
+                        "  [grey62]Требуется облачный пароль (2FA). Введите пароль и нажмите Enter.[/]"
+                    )
                     for pwd_attempt in range(1, 4):
                         pwd = Prompt.ask(
                             "  Пароль двухфакторной защиты (2FA)",
-                            password=True,
                             console=console,
                         )
                         try:
