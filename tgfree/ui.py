@@ -158,10 +158,14 @@ class Dashboard:
         self.checked = 0
         self.api_calls = 0
         self.api_status = "ожидание кандидатов…" if api_label != "выкл" else "отключён"
+        self.fragment_slow = False
 
     # ------------------------- учёт ------------------------- #
     def set_api_status(self, message: str) -> None:
         self.api_status = message
+
+    def set_fragment_slow(self, is_slow: bool) -> None:
+        self.fragment_slow = is_slow
 
     def add(self, result: Result) -> None:
         self.counts[result.status] += 1
@@ -273,6 +277,13 @@ class Dashboard:
         if self.api_calls:
             api_line.append(f"   (проверено через API: {fmt_num(self.api_calls)})", style="grey50")
 
+        if self.fragment_slow:
+            frag_line = Text(
+                "Fragment: замедление до 1/с (ошибка разбора — восстановится автоматически)",
+                style="bold yellow",
+            )
+            return Group(grid, api_line, frag_line)
+
         return Group(grid, api_line)
 
     def _table(self) -> Table:
@@ -346,6 +357,7 @@ class Dashboard:
         return Panel(
             inner,
             title="[bold bright_cyan]tgfree[/] [grey62]· Поиск свободных юзернеймов[/]",
+            subtitle="[grey62]Остановить поиск: [bold white]Q[/] / [bold white]Esc[/] / [bold white]Ctrl+C[/][/]",
             border_style="cyan",
             box=box.ROUNDED,
             padding=(0, 1),
@@ -431,6 +443,7 @@ class RecheckDashboard:
         return Panel(
             inner,
             title="[bold bright_cyan]tgfree[/] [grey62]· Перепроверка FREE через Telethon API[/]",
+            subtitle="[grey62]Остановить: [bold white]Q[/] / [bold white]Esc[/] / [bold white]Ctrl+C[/][/]",
             border_style="cyan",
             box=box.ROUNDED,
             padding=(0, 1),

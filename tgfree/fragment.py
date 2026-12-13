@@ -26,7 +26,9 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+import time
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
 
@@ -95,22 +97,67 @@ class FragmentChecker:
         retries: int = 2,
         delay: float = 0.0,
         available_is_free: bool = False,
+        on_slow_change: Callable[[bool], None] | None = None,
     ) -> None:
         self.client = client
         self.limiter = limiter
         self.retries = retries
         self.delay = delay
         self.available_is_free = available_is_free
+        self.on_slow_change = on_slow_change
+        self._base_limit = limiter.limit
+        self.slow_mode = False
+        self._slow_lock = asyncio.Lock()
+        self._last_slow_call = 0.0
 
-    async def check(self, username: str) -> FragmentResult:
+    def _set_slow_mode(self, enabled: bool) -> None:
+        if self.slow_mode == enabled:
+            return
+        self.slow_mode = enabled
+        self.limiter.limit = 1 if enabled else self._base_limit
+        if enabled:
+            self._last_slow_call = time.monotonic()
+        if self.on_slow_change is not None:
+            self.on_slow_change(enabled)
+
+    async def _wait_slow_slot(self, stop_event: asyncio.Event | None) -> bool:
+        async with self._slow_lock:
+            now = time.monotonic()
+            remaining = (self._last_slow_call + 1.0) - now
+            while remaining > 0:
+                if stop_event is not None and stop_event.is_set():
+                    return False
+                await asyncio.sleep(min(0.2, remaining))
+                remaining = (self._last_slow_call + 1.0) - time.monotonic()
+            if stop_event is not None and stop_event.is_set():
+                return False
+            self._last_slow_call = time.monotonic()
+            return True
+
+    async def check(
+        self,
+        username: str,
+        stop_event: asyncio.Event | None = None,
+    ) -> FragmentResult:
         url = f"{FRAGMENT_BASE}{username}"
         for attempt in range(1, self.retries + 1):
+            if stop_event is not None and stop_event.is_set():
+                return FragmentResult(username, error="остановлено")
+            if self.slow_mode:
+                if not await self._wait_slow_slot(stop_event):
+                    return FragmentResult(username, error="остановлено")
+
             await self.limiter.acquire()
             try:
-                if self.delay:
+                if self.delay and not self.slow_mode:
                     await asyncio.sleep(random.uniform(0, self.delay))
                 resp = await self.client.get(url)
-                return self._interpret(username, resp)
+                res = self._interpret(username, resp)
+                if res.error in ("не удалось разобрать Fragment", "RATE_LIMITED"):
+                    self._set_slow_mode(True)
+                elif res.error is None:
+                    self._set_slow_mode(False)
+                return res
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt == self.retries:
                     return FragmentResult(username, error=exc.__class__.__name__)

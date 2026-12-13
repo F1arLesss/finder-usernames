@@ -240,6 +240,31 @@ def _resolve_account(
     )
 
 
+async def _watch_stop_key(stop_event: asyncio.Event, on_stop=None) -> None:
+    """Следит за нажатием Q / Й / Esc в консоли Windows для мягкой остановки поиска."""
+    if sys.platform != "win32":
+        return
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return
+        import msvcrt
+    except Exception:
+        return
+
+    while not stop_event.is_set():
+        try:
+            while msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("q", "Q", "й", "Й", "\x1b", "\x03"):
+                    if on_stop is not None:
+                        on_stop()
+                    stop_event.set()
+                    return
+        except Exception:
+            return
+        await asyncio.sleep(0.1)
+
+
 # --------------------------------------------------------------------------- #
 # основной конвейер поиска
 # --------------------------------------------------------------------------- #
@@ -296,6 +321,12 @@ async def run_pipeline(
         max_rows=visible_rows,
     )
 
+    def _on_fragment_slow(is_slow: bool) -> None:
+        dashboard.set_fragment_slow(is_slow)
+        limiter.limit = 1 if is_slow else args.concurrency
+
+    fragment.on_slow_change = _on_fragment_slow
+
     telethon_checker: TelethonChecker | None = None
     if account is not None:
         telethon_checker = TelethonChecker(
@@ -320,23 +351,20 @@ async def run_pipeline(
     considered = 0
     saved = 0
     accept_lock = asyncio.Lock()
+    stopped_by_user = False
+
+    def _on_user_stop() -> None:
+        nonlocal stopped_by_user
+        stopped_by_user = True
 
     async def producer() -> None:
         nonlocal emitted, considered
         iterator = iter(source)
-        stall_limit = 20_000
-        rejected = 0
+        skipped = 0
         repeats = 0
-        repeat_limit = 5_000
+        repeat_limit = 10_000
         seen: set[str] = set()
         while not stop.is_set():
-            if rejected >= stall_limit:
-                console.print(
-                    "[yellow]! Генератор не даёт подходящих кандидатов "
-                    f"(отсеяно {rejected:,}) — проверка остановлена.[/]\n"
-                    "[grey50]Попробуйте другой --mode или другую длину --len.[/]\n"
-                )
-                break
             if args.limit and emitted >= args.limit:
                 break
             if args.target and dashboard.free_count >= args.target:
@@ -346,18 +374,19 @@ async def run_pipeline(
             except StopIteration:
                 break
 
+            skipped += 1
+            if skipped % 1_000 == 0:
+                await asyncio.sleep(0)
+
             ok, _reason = args.filters.accepts(name)
             if not ok:
-                rejected += 1
                 continue
             ok, _reason = args.purity.check(name)
             if not ok:
-                rejected += 1
                 continue
 
             score = scorer.score(name)
             if score.value < scorer.threshold:
-                rejected += 1
                 continue
 
             if name in seen:
@@ -382,10 +411,9 @@ async def run_pipeline(
             seen.add(name)
 
             if storage.knows(name):
-                rejected += 1
                 continue
 
-            rejected = 0
+            skipped = 0
             considered += 1
             emitted += 1
             await queue.put(name)
@@ -403,7 +431,9 @@ async def run_pipeline(
                 result.status = Status.INVALID
                 result.error = "4 символа: нужен Fragment, а он отключён"
                 return result
-            frag = await _fragment_check(fragment, name)
+            frag = await _fragment_check(fragment, name, stop_event=stop)
+            if stop.is_set() and frag.error == "остановлено":
+                return None
             result.status = Status.FREE
             _apply_fragment_result(result, frag, extra_note="только Fragment")
             return result
@@ -423,7 +453,9 @@ async def run_pipeline(
             return result
 
         if not args.skip_fragment:
-            frag = await _fragment_check(fragment, name)
+            frag = await _fragment_check(fragment, name, stop_event=stop)
+            if stop.is_set() and frag.error == "остановлено":
+                return None
             _apply_fragment_result(result, frag)
             if result.status is not Status.FREE:
                 return result
@@ -480,18 +512,21 @@ async def run_pipeline(
 
     tasks = [asyncio.create_task(producer())]
     tasks += [asyncio.create_task(worker()) for _ in range(args.concurrency)]
+    key_task = asyncio.create_task(_watch_stop_key(stop, on_stop=_on_user_stop))
 
     try:
         with Live(dashboard, console=console, refresh_per_second=8, transient=False):
             await asyncio.gather(*tasks)
     except KeyboardInterrupt:
+        stopped_by_user = True
         stop.set()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        console.print("\n[yellow]Остановлено вручную. Найденное сохранено.[/]")
     finally:
         stop.set()
+        key_task.cancel()
+        await asyncio.gather(key_task, return_exceptions=True)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -502,6 +537,9 @@ async def run_pipeline(
     await client.aclose()
     await fr_client.aclose()
 
+    if stopped_by_user:
+        console.print("\n[yellow]Поиск остановлен пользователем. Найденное сохранено.[/]")
+
     if telethon_checker is not None and telethon_checker.fatal_error:
         console.print(f"\n[bold red]✗ Остановка API:[/] {telethon_checker.fatal_error}")
 
@@ -509,9 +547,13 @@ async def run_pipeline(
     return 0
 
 
-async def _fragment_check(fragment: FragmentChecker, name: str) -> FragmentResult:
+async def _fragment_check(
+    fragment: FragmentChecker,
+    name: str,
+    stop_event: asyncio.Event | None = None,
+) -> FragmentResult:
     try:
-        return await fragment.check(name)
+        return await fragment.check(name, stop_event=stop_event)
     except Exception as exc:
         return FragmentResult(name, error=exc.__class__.__name__)
 
@@ -555,6 +597,12 @@ async def run_recheck(
 
     dashboard = RecheckDashboard(console, total=len(items), api_label=account.short_label)
     stop = asyncio.Event()
+    recheck_user_stop = False
+
+    def _on_recheck_stop() -> None:
+        nonlocal recheck_user_stop
+        recheck_user_stop = True
+
     telethon_checker = TelethonChecker(
         account=account,
         delay_ms=telethon_delay_ms,
@@ -571,13 +619,16 @@ async def run_recheck(
             await fr_client.aclose()
         return 2
 
+    key_task = asyncio.create_task(_watch_stop_key(stop, on_stop=_on_recheck_stop))
     try:
         with Live(dashboard, console=console, refresh_per_second=6, transient=False):
             for idx, item in enumerate(items, start=1):
                 if stop.is_set():
                     break
                 if fragment is not None:
-                    frag = await _fragment_check(fragment, item.username)
+                    frag = await _fragment_check(fragment, item.username, stop_event=stop)
+                    if stop.is_set() and frag.error == "остановлено":
+                        break
                     if frag.status is None and frag.error:
                         item.status = Status.ERROR
                         item.error = f"Fragment: {frag.error}"
@@ -603,13 +654,19 @@ async def run_recheck(
                 if telethon_checker.fatal_error:
                     break
     except KeyboardInterrupt:
+        recheck_user_stop = True
         stop.set()
-        console.print("\n[yellow]Перепроверка прервана. Проверенные записи сохранены.[/]")
     finally:
+        stop.set()
+        key_task.cancel()
+        await asyncio.gather(key_task, return_exceptions=True)
         await telethon_checker.__aexit__(None, None, None)
         if fr_client is not None:
             await fr_client.aclose()
         total_free_left = storage.sync_output_files()
+
+    if recheck_user_stop:
+        console.print("\n[yellow]Перепроверка прервана пользователем. Проверенные записи сохранены.[/]")
 
     if telethon_checker.fatal_error:
         console.print(f"\n[bold red]✗ Остановка API:[/] {telethon_checker.fatal_error}")
