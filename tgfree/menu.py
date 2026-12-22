@@ -18,6 +18,7 @@ MODE_CHOICES = {
     "2": ("patterns", "палиндромы, ритм-маски, цифры", "aboba, rotar, v1000"),
     "3": ("dictionary", "словарь words.txt + аффиксы", "novaton, devhub, myecho"),
     "4": ("mixed", "смешанный — все виды случайно", "всё перечисленное"),
+    "5": ("random", "полный рандом без условий", "x9kqp, zqwvt, a3b9z"),
 }
 
 
@@ -31,13 +32,15 @@ def _ask_len(default: str = "5-6") -> str:
 
 
 def _ask_yes(prompt: str, default: bool = True) -> bool:
-    suffix = "[Д/н]" if default else "[д/Н]"
+    suffix = "[+/-]" if default else "[-/+]"
     value = Prompt.ask(
         f"  {prompt} {suffix}",
-        default="д" if default else "н",
+        default="+" if default else "-",
         console=console,
     ).strip().lower()
-    return value.startswith(("д", "y", "1", "t"))
+    if value.startswith("-"):
+        return False
+    return value.startswith(("+", "д", "y", "1", "t"))
 
 
 def _ask_int(prompt: str, default: int) -> int:
@@ -147,7 +150,18 @@ def menu_search(config: dict) -> list[str]:
     mode = MODE_CHOICES.get(mode_key, MODE_CHOICES["4"])[0]
 
     length = _ask_len(str(config.get("default_len", "5-6")))
-    min_score = _ask_int("Минимальный балл красоты", int(config.get("min_score", 50)))
+    extra_flags: list[str] = []
+    if mode == "random":
+        console.print("  [grey62]Режим random: фильтры чистоты и порог балла отключены.[/]")
+        min_score = 0
+        extra_flags.append(
+            "--digits" if _ask_yes("Использовать цифры (0-9)?", default=True) else "--no-digits"
+        )
+        extra_flags.append(
+            "--underscore" if _ask_yes("Использовать подчёркивание (_)?", default=False) else "--no-underscore"
+        )
+    else:
+        min_score = _ask_int("Минимальный балл красоты", int(config.get("min_score", 50)))
     target = _ask_int("Сколько свободных ников найти (0 = без лимита)", int(config.get("target", 10)))
 
     argv = [
@@ -156,6 +170,7 @@ def menu_search(config: dict) -> list[str]:
         "--len", length,
         "--min-score", str(min_score),
         "--target", str(target),
+        *extra_flags,
     ]
     if _ask_yes("Показывать Windows-уведомления при находке FREE?", bool(config.get("notify_toast", True))):
         argv.append("--toast")

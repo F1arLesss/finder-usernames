@@ -67,12 +67,13 @@ DEFAULT_CONFIG = {
     "telethon_max_flood_wait": 60,
 }
 
-MODES = ("phonetic", "patterns", "dictionary", "mixed")
+MODES = ("phonetic", "patterns", "dictionary", "mixed", "random")
 MODE_TITLES = {
     "phonetic": "фонетический (CVCVC/VCVCV/CVCCV)",
     "patterns": "паттерны (палиндромы, ритм-маски, цифры)",
     "dictionary": "словарь + тренды (words.txt)",
     "mixed": "смешанный (все виды случайно)",
+    "random": "полный рандом (без условий и порога балла)",
 }
 
 
@@ -166,6 +167,13 @@ def build_source(mode: str, filters: Filters, words: list[str], seed: int | None
         return beauty.pattern_names(filters.lengths, rng)
     if mode == "dictionary":
         return beauty.dictionary_names(words, prefixes, suffixes, rng)
+    if mode == "random":
+        return beauty.random_names(
+            filters.lengths,
+            rng,
+            allow_digits=filters.allow_digits,
+            allow_underscore=filters.allow_underscore,
+        )
     return beauty.mixed_names(filters.lengths, words, prefixes, suffixes, rng)
 
 
@@ -381,13 +389,14 @@ async def run_pipeline(
             ok, _reason = args.filters.accepts(name)
             if not ok:
                 continue
-            ok, _reason = args.purity.check(name)
-            if not ok:
-                continue
+            if args.mode != "random":
+                ok, _reason = args.purity.check(name)
+                if not ok:
+                    continue
 
-            score = scorer.score(name)
-            if score.value < scorer.threshold:
-                continue
+                score = scorer.score(name)
+                if score.value < scorer.threshold:
+                    continue
 
             if name in seen:
                 repeats += 1
@@ -796,7 +805,7 @@ def cmd_search(
         starts_with=args.starts_with.lower() if args.starts_with else None,
         ends_with=args.ends_with.lower() if args.ends_with else None,
         contains=args.contains.lower() if args.contains else None,
-        exclude_bot_suffix=not args.keep_bot_suffix,
+        exclude_bot_suffix=False if args.mode == "random" else (not args.keep_bot_suffix),
     )
     purity = beauty.purity_for_mode(args.mode, lengths)
     purity.allow_digits = args.digits
@@ -1097,9 +1106,11 @@ def cmd_help(parser: argparse.ArgumentParser) -> int:
     console.print("  phonetic    фонетика CVCVC/VCVCV/CVCCV без q,x,z,j,w")
     console.print("  patterns    палиндромы, ритм-маски ABABA/AABAA/ABBBA/ABCAB, цифры x0000")
     console.print("  dictionary  словарь words.txt + суффиксы (ai, ton, dev…) и приставки")
-    console.print("  mixed       смешанный — все виды случайно (по умолчанию)\n")
+    console.print("  mixed       смешанный — все виды случайно (по умолчанию)")
+    console.print("  random      полный рандом — без фильтров чистоты и порога балла\n")
     console.print("[bold]Примеры:[/]")
     console.print("  tgfree.cmd search --mode mixed --len 5-6 --target 10")
+    console.print("  tgfree.cmd search --mode random --len 5-6 --target 0")
     console.print("  tgfree.cmd recheck")
     console.print("  tgfree.cmd check @osama @rocco")
     console.print("  tgfree.cmd search --no-telethon --target 10\n")
@@ -1145,7 +1156,7 @@ def apply_config(args, config: dict) -> None:
     args.target = args.target if args.target is not None else int(config.get("target", 10))
     args.mode = args.mode or config.get("generation_mode", "mixed")
     if args.digits is None:
-        args.digits = args.mode in ("patterns", "mixed")
+        args.digits = args.mode in ("patterns", "mixed", "random")
     if args.underscore is None:
         args.underscore = False
     args.min_score = args.min_score if args.min_score is not None else int(config.get("min_score", 50))

@@ -366,6 +366,27 @@ def mixed_names(
         yield next(sources[rng.choice(list(sources))])
 
 
+def random_names(
+    lengths: tuple[int, ...],
+    rng: random.Random,
+    allow_digits: bool = True,
+    allow_underscore: bool = False,
+) -> Iterator[str]:
+    """Полный рандом: случайные валидные ники Telegram без масок и словарей."""
+    allowed = list(lengths) or [5, 6]
+    first_pool = string.ascii_lowercase
+    base_pool = string.ascii_lowercase + (string.digits if allow_digits else "")
+    full_pool = base_pool + ("_" if allow_underscore else "")
+    while True:
+        n = rng.choice(allowed)
+        chars = [rng.choice(first_pool)]
+        for idx in range(1, n):
+            is_last = idx == n - 1
+            pool = base_pool if (not allow_underscore or is_last or chars[-1] == "_") else full_pool
+            chars.append(rng.choice(pool))
+        yield "".join(chars)
+
+
 # --------------------------------------------------------------------------- #
 # данные для словарного режима
 # --------------------------------------------------------------------------- #

@@ -202,8 +202,12 @@ class Dashboard:
         left1.append(self.mode, style="bold white")
         left1.append("  ·  Длина: ", style="grey62")
         left1.append(lens_str, style="bold white")
-        left1.append("  ·  Балл от ", style="grey62")
-        left1.append(str(self.min_score), style="bold yellow")
+        if self.mode == "random":
+            left1.append("  ·  ", style="grey62")
+            left1.append("без условий", style="bold yellow")
+        else:
+            left1.append("  ·  Балл от ", style="grey62")
+            left1.append(str(self.min_score), style="bold yellow")
 
         elapsed = fmt_duration(time.monotonic() - self.started)
         right1 = Text()
