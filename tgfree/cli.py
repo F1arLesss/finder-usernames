@@ -7,7 +7,7 @@ import asyncio
 import random
 import sys
 import tomllib
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 
 from rich.console import Console
@@ -43,10 +43,11 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = {
     "proxy": "http://127.0.0.1:2080",
     "fragment_proxy": "direct",
-    "concurrency": 10,
-    "fragment_concurrency": 5,
+    "concurrency": 20,
+    "fragment_concurrency": 3,
     "timeout": 15.0,
-    "delay_ms": 50,
+    "delay_ms": 15,
+    "fragment_delay_ms": 250,
     "retries": 3,
     "default_len": "5-6",
     "check_fragment": True,
@@ -63,7 +64,7 @@ DEFAULT_CONFIG = {
     "phone": "",
     "sessions_dir": "sessions",
     "telethon_proxy": "same",
-    "telethon_delay_ms": 1200,
+    "telethon_delay_ms": 350,
     "telethon_max_flood_wait": 60,
 }
 
@@ -304,13 +305,13 @@ async def run_pipeline(
 
     fr_client = make_client(args.fragment_proxy, args.timeout, follow_redirects=True)
     fr_limiter = AdaptiveLimiter(
-        start=args.fragment_concurrency, maximum=args.fragment_concurrency * 2
+        start=args.fragment_concurrency, maximum=max(args.fragment_concurrency, 5)
     )
     fragment = FragmentChecker(
         client=fr_client,
         limiter=fr_limiter,
         retries=args.retries,
-        delay=args.delay,
+        delay=args.fragment_delay,
         available_is_free=args.fragment_available_is_free,
     )
 
@@ -331,7 +332,7 @@ async def run_pipeline(
 
     def _on_fragment_slow(is_slow: bool) -> None:
         dashboard.set_fragment_slow(is_slow)
-        limiter.limit = 1 if is_slow else args.concurrency
+        limiter.limit = max(2, args.concurrency // 2) if is_slow else args.concurrency
 
     fragment.on_slow_change = _on_fragment_slow
 
@@ -355,6 +356,8 @@ async def run_pipeline(
     queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=max(args.concurrency * 8, 32))
     stop = asyncio.Event()
     requeues: Counter[str] = Counter()
+    frag_retries: Counter[str] = Counter()
+    frag_retry_buffer: deque[str] = deque()
     emitted = 0
     considered = 0
     saved = 0
@@ -373,9 +376,14 @@ async def run_pipeline(
         repeat_limit = 10_000
         seen: set[str] = set()
         while not stop.is_set():
-            if args.limit and emitted >= args.limit:
-                break
             if args.target and dashboard.free_count >= args.target:
+                break
+            if frag_retry_buffer and not fragment.slow_mode:
+                retry_name = frag_retry_buffer.popleft()
+                dashboard.set_retry_queued(len(frag_retry_buffer))
+                await queue.put(retry_name)
+                continue
+            if args.limit and emitted >= args.limit:
                 break
             try:
                 name = next(iterator)
@@ -426,6 +434,12 @@ async def run_pipeline(
             considered += 1
             emitted += 1
             await queue.put(name)
+        while frag_retry_buffer and not stop.is_set():
+            if args.target and dashboard.free_count >= args.target:
+                break
+            retry_name = frag_retry_buffer.popleft()
+            dashboard.set_retry_queued(len(frag_retry_buffer))
+            await queue.put(retry_name)
         for _ in range(args.concurrency):
             await queue.put(None)
 
@@ -481,9 +495,17 @@ async def run_pipeline(
     async def worker() -> None:
         nonlocal saved
         while True:
-            name = await queue.get()
-            if name is None:
-                return
+            if not stop.is_set() and frag_retry_buffer and not fragment.slow_mode:
+                name = frag_retry_buffer.popleft()
+                dashboard.set_retry_queued(len(frag_retry_buffer))
+            else:
+                name = await queue.get()
+                if name is None:
+                    if not stop.is_set() and frag_retry_buffer:
+                        name = frag_retry_buffer.popleft()
+                        dashboard.set_retry_queued(len(frag_retry_buffer))
+                    else:
+                        return
             if stop.is_set():
                 continue
 
@@ -494,6 +516,16 @@ async def run_pipeline(
             if result.status is Status.RATE_LIMITED and requeues[name] < 3:
                 requeues[name] += 1
                 await queue.put(name)
+                continue
+
+            if (
+                result.status is Status.ERROR
+                and (result.error or "").startswith("Fragment:")
+                and frag_retries[name] < 3
+            ):
+                frag_retries[name] += 1
+                frag_retry_buffer.append(name)
+                dashboard.record_retry_queued(result, len(frag_retry_buffer))
                 continue
 
             if args.target and result.status is Status.FREE:
@@ -998,6 +1030,12 @@ def _add_network_args(subparser: argparse.ArgumentParser, config: dict) -> None:
     )
     subparser.add_argument("--timeout", type=float, default=None, help="таймаут запроса, сек")
     subparser.add_argument("--delay", type=float, default=None, help="пауза между запросами, сек")
+    subparser.add_argument(
+        "--fragment-delay",
+        type=float,
+        default=None,
+        help="пауза между запросами к fragment.com, сек",
+    )
     subparser.add_argument("--retries", type=int, default=None, help="повторов на ошибку сети")
 
 
@@ -1143,6 +1181,11 @@ def apply_config(args, config: dict) -> None:
     )
     args.timeout = args.timeout or float(config["timeout"])
     args.delay = args.delay if args.delay is not None else float(config["delay_ms"]) / 1000.0
+    args.fragment_delay = (
+        args.fragment_delay
+        if args.fragment_delay is not None
+        else float(config.get("fragment_delay_ms", 250)) / 1000.0
+    )
     args.retries = args.retries or int(config["retries"])
     args.fragment_available_is_free = bool(config.get("fragment_available_is_free", False))
 

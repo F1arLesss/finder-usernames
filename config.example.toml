@@ -8,16 +8,19 @@ proxy = "http://127.0.0.1:2080"
 fragment_proxy = "direct"
 
 # Сколько запросов к t.me выполнять одновременно (адаптивно снижается при 429).
-concurrency = 10
+concurrency = 20
 
 # Сколько запросов к fragment.com выполнять одновременно. Fragment медленнее.
-fragment_concurrency = 5
+fragment_concurrency = 3
+
+# Пауза между запросами к fragment.com, миллисекунды (меньше ошибок 500/429).
+fragment_delay_ms = 250
 
 # Таймаут одного запроса, секунды.
 timeout = 15.0
 
 # Пауза-джиттер между запросами, миллисекунды.
-delay_ms = 50
+delay_ms = 15
 
 # Повторы при сетевых ошибках на один ник.
 retries = 3
@@ -85,7 +88,8 @@ phone = ""
 telethon_proxy = "same"
 
 # Пауза между проверками через Telegram API (мс), чтобы снизить риск FloodWait.
-telethon_delay_ms = 1200
+# Адаптивно снижается до ~200 мс на успехах и повышается при FloodWait.
+telethon_delay_ms = 350
 
 # Максимальное время FloodWait (сек), которое программа ждёт автоматически.
 telethon_max_flood_wait = 60

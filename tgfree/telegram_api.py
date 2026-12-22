@@ -417,36 +417,64 @@ def _prompt_phone(
     if saved_accounts:
         lines.append("")
         lines.append("[bold]Сохранённые сессии:[/]")
-        for acc in saved_accounts:
+        for idx, acc in enumerate(saved_accounts, start=1):
             phone_lbl = acc["phone"] or acc["stem"]
-            uname = f" [green]@{acc['username']}[/]" if acc["username"] else ""
+            uname = f"[green]@{acc['username']}[/] " if acc["username"] else ""
             name_lbl = f" — {acc['display_name']}" if acc["display_name"] else ""
-            lines.append(f"  [cyan]●[/] [bold]{phone_lbl}[/]{uname}{name_lbl}")
+            lines.append(f"  [bold cyan][{idx}][/] {uname}[bold]{phone_lbl}[/]{name_lbl}")
 
     lines.append("")
-    lines.append(
-        "[grey62]Введите номер в международном формате (+79991234567) или [bold]skip[/bold] без API.[/]"
-    )
+    if saved_accounts:
+        hint = (
+            f"Введите номер сессии [bold](1–{len(saved_accounts)})[/bold], "
+            "новый телефон (+79991234567) или [bold]skip[/bold] без API."
+            if len(saved_accounts) > 1
+            else "Введите [bold]1[/bold] для входа в сессию, новый телефон (+79991234567) или [bold]skip[/bold] без API."
+        )
+        lines.append(f"[grey62]{hint}[/]")
+    else:
+        lines.append(
+            "[grey62]Введите номер в международном формате (+79991234567) или [bold]skip[/bold] без API.[/]"
+        )
 
     console.print(Panel("\n".join(lines), border_style="cyan", padding=(0, 2)))
 
-    default_phone = settings.phone
-    if not default_phone and saved_accounts:
-        default_phone = saved_accounts[0]["phone"]
+    default_idx: str | None = None
+    if saved_accounts:
+        default_idx = "1"
+        if settings.phone:
+            for idx, acc in enumerate(saved_accounts, start=1):
+                if acc["phone"] == settings.phone:
+                    default_idx = str(idx)
+                    break
 
     while True:
-        if default_phone:
-            raw = Prompt.ask("  Номер телефона", default=default_phone, console=console).strip()
+        if default_idx is not None:
+            raw = Prompt.ask(
+                "  Номер сессии или телефона",
+                default=default_idx,
+                console=console,
+            ).strip()
         else:
             raw = Prompt.ask("  Номер телефона", console=console).strip()
 
         if raw.lower() in ("skip", "нет", "off", "no", "-"):
             return None
 
+        if raw.isdigit() and 1 <= int(raw) <= len(saved_accounts):
+            chosen = saved_accounts[int(raw) - 1]
+            if chosen["phone"]:
+                return chosen["phone"]
+
         phone = normalize_phone(raw)
         digits = re.sub(r"\D+", "", phone)
         if len(digits) < 7 or len(digits) > 16:
-            console.print("  [red]✗ Введите корректный номер (например, +79991234567).[/]")
+            if saved_accounts:
+                console.print(
+                    f"  [red]✗ Введите номер сессии (1–{len(saved_accounts)}) или телефон (например, +79991234567).[/]"
+                )
+            else:
+                console.print("  [red]✗ Введите корректный номер (например, +79991234567).[/]")
             continue
         return phone
 
@@ -666,18 +694,21 @@ class TelethonChecker:
     def __init__(
         self,
         account: ConnectedAccount,
-        delay_ms: int = 1200,
+        delay_ms: int = 350,
         max_flood_wait: int = 60,
         status_cb: Callable[[str], None] | None = None,
     ) -> None:
         self.account = account
-        self.delay_s = max(0.0, delay_ms / 1000.0)
+        self.base_delay_s = max(0.0, delay_ms / 1000.0)
+        self.min_delay_s = min(0.2, self.base_delay_s) if self.base_delay_s > 0 else 0.0
+        self.delay_s = self.base_delay_s
         self.max_flood_wait = max(0, max_flood_wait)
         self.status_cb = status_cb
         self._client: TelegramClient | None = None
         self._lock = asyncio.Lock()
         self._last_call = 0.0
         self._pause_until = 0.0
+        self._ok_streak = 0
         self.fatal_error: str | None = None
 
     async def __aenter__(self) -> "TelethonChecker":
@@ -765,9 +796,9 @@ class TelethonChecker:
                 ):
                     return None
 
-            # Выдерживаем щадящую паузу между запросами к MTProto.
+            # Выдерживаем адаптивную паузу между запросами к MTProto.
             elapsed = time.monotonic() - self._last_call
-            target_gap = self.delay_s + random.uniform(0.0, 0.25)
+            target_gap = self.delay_s + (random.uniform(0.0, 0.08) if self.delay_s > 0 else 0.0)
             if elapsed < target_gap:
                 if not await self._sleep_interruptible(target_gap - elapsed, stop_event):
                     return None
@@ -781,6 +812,10 @@ class TelethonChecker:
                     if not self._client.is_connected():
                         await self._reconnect()
                     available = await self._client(CheckUsernameRequest(username=username))
+                    self._ok_streak += 1
+                    if self._ok_streak >= 20 and self.delay_s > self.min_delay_s:
+                        self.delay_s = max(self.min_delay_s, self.delay_s * 0.85)
+                        self._ok_streak = 0
                     if available:
                         self._set_status(f"@{username} свободен ✓")
                         return ApiCheckResult(
@@ -824,6 +859,9 @@ class TelethonChecker:
 
                 except errors.FloodError as exc:
                     wait_s = max(1, int(getattr(exc, "seconds", 5) or 5))
+                    # Антифрод сработал — увеличиваем паузу, затем плавно ускоримся на успехах.
+                    self._ok_streak = 0
+                    self.delay_s = min(3.0, max(1.0, self.delay_s * 2.0))
                     if wait_s <= self.max_flood_wait and attempt < 3:
                         self._pause_until = time.monotonic() + wait_s
                         ok = await self._sleep_interruptible(

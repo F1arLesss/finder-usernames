@@ -150,16 +150,20 @@ class FragmentChecker:
             await self.limiter.acquire()
             try:
                 if self.delay and not self.slow_mode:
-                    await asyncio.sleep(random.uniform(0, self.delay))
+                    await asyncio.sleep(random.uniform(self.delay * 0.5, self.delay * 1.5))
                 resp = await self.client.get(url)
                 res = self._interpret(username, resp)
-                if res.error in ("не удалось разобрать Fragment", "RATE_LIMITED"):
+                if res.error is not None:
                     self._set_slow_mode(True)
-                elif res.error is None:
+                    await self.limiter.penalize(1.0)
+                else:
                     self._set_slow_mode(False)
+                    await self.limiter.reward()
                 return res
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 if attempt == self.retries:
+                    self._set_slow_mode(True)
+                    await self.limiter.penalize(1.0)
                     return FragmentResult(username, error=exc.__class__.__name__)
                 await asyncio.sleep(min(2 ** attempt, 8) * (0.5 + random.random()))
             finally:

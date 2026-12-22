@@ -156,9 +156,12 @@ class Dashboard:
         self.recent_feed: deque[Result] = deque(maxlen=4)
         self.started = time.monotonic()
         self.checked = 0
+        self._recent_times: deque[float] = deque()
+        self._rate_window = 5.0
         self.api_calls = 0
         self.api_status = "ожидание кандидатов…" if api_label != "выкл" else "отключён"
         self.fragment_slow = False
+        self.retry_queued = 0
 
     # ------------------------- учёт ------------------------- #
     def set_api_status(self, message: str) -> None:
@@ -167,7 +170,20 @@ class Dashboard:
     def set_fragment_slow(self, is_slow: bool) -> None:
         self.fragment_slow = is_slow
 
+    def set_retry_queued(self, count: int) -> None:
+        self.retry_queued = max(0, count)
+
+    def record_retry_queued(self, result: Result, queue_len: int) -> None:
+        """Показывает временную ошибку в ленте и счётчике повторов без сохранения в итоговую статистику."""
+        self.retry_queued = max(0, queue_len)
+        self.recent_feed.appendleft(result)
+
     def add(self, result: Result) -> None:
+        now = time.monotonic()
+        self._recent_times.append(now)
+        cutoff = now - self._rate_window
+        while self._recent_times and self._recent_times[0] < cutoff:
+            self._recent_times.popleft()
         self.counts[result.status] += 1
         self.checked += 1
         if result.api_checked:
@@ -187,8 +203,12 @@ class Dashboard:
 
     @property
     def rate(self) -> float:
-        elapsed = max(time.monotonic() - self.started, 0.001)
-        return self.done / elapsed
+        now = time.monotonic()
+        cutoff = now - self._rate_window
+        while self._recent_times and self._recent_times[0] < cutoff:
+            self._recent_times.popleft()
+        window = min(self._rate_window, max(now - self.started, 0.2))
+        return len(self._recent_times) / window
 
     # ------------------------- рендер ------------------------ #
     def _top_grid(self) -> Table:
@@ -281,11 +301,11 @@ class Dashboard:
         if self.api_calls:
             api_line.append(f"   (проверено через API: {fmt_num(self.api_calls)})", style="grey50")
 
-        if self.fragment_slow:
-            frag_line = Text(
-                "Fragment: замедление до 1/с (ошибка разбора — восстановится автоматически)",
-                style="bold yellow",
-            )
+        if self.fragment_slow or self.retry_queued:
+            msg = "Fragment: замедление до 1/с (ошибка — ждём восстановления)"
+            if self.retry_queued:
+                msg += f" · в очереди на повтор: {self.retry_queued}"
+            frag_line = Text(msg, style="bold yellow")
             return Group(grid, api_line, frag_line)
 
         return Group(grid, api_line)
