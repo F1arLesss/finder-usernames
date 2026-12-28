@@ -35,6 +35,10 @@ from telethon import TelegramClient, errors
 from telethon.tl.functions.account import CheckUsernameRequest
 
 from .checker import Status
+from .logger import get_logger
+from .net import mask_proxy_label, parse_proxy_list
+
+log = get_logger("telethon")
 
 
 class TelethonFatalError(RuntimeError):
@@ -118,7 +122,10 @@ def resolve_telethon_proxy(telethon_proxy: str | None, http_proxy: str | None) -
         low = raw.lower()
     if low in ("", "none", "direct", "off"):
         return None
-    return raw
+    for candidate in parse_proxy_list(raw):
+        if candidate is not None:
+            return candidate
+    return None
 
 
 def parse_telethon_proxy(proxy_url: str | None) -> dict | None:
@@ -641,6 +648,10 @@ def connect_session_interactive(
             return None
 
         except (OSError, TimeoutError, ConnectionError, ValueError, RuntimeError) as exc:
+            log.warning(
+                "session connect error via %s: %s: %s",
+                mask_proxy_label(proxy_url), exc.__class__.__name__, exc,
+            )
             console.print(f"  [bold red]✗ Ошибка подключения к Telegram API:[/] {exc}")
             table = Table(box=None, show_header=False, pad_edge=False)
             table.add_row("  [bold cyan]1[/]", "Повторить подключение")
@@ -694,13 +705,13 @@ class TelethonChecker:
     def __init__(
         self,
         account: ConnectedAccount,
-        delay_ms: int = 350,
+        delay_ms: int = 1500,
         max_flood_wait: int = 60,
         status_cb: Callable[[str], None] | None = None,
     ) -> None:
         self.account = account
         self.base_delay_s = max(0.0, delay_ms / 1000.0)
-        self.min_delay_s = min(0.2, self.base_delay_s) if self.base_delay_s > 0 else 0.0
+        self.min_delay_s = min(1.0, self.base_delay_s) if self.base_delay_s > 0 else 0.0
         self.delay_s = self.base_delay_s
         self.max_flood_wait = max(0, max_flood_wait)
         self.status_cb = status_cb
@@ -712,6 +723,11 @@ class TelethonChecker:
         self.fatal_error: str | None = None
 
     async def __aenter__(self) -> "TelethonChecker":
+        log.info(
+            "connecting Telethon session %s via %s",
+            self.account.short_label,
+            mask_proxy_label(self.account.proxy_url),
+        )
         self._client = make_telegram_client(
             self.account.session_path,
             self.account.api_id,
@@ -722,9 +738,11 @@ class TelethonChecker:
         if not await self._client.is_user_authorized():
             await self._client.disconnect()
             self._client = None
+            log.error("Telethon session %s is not authorized", self.account.short_label)
             raise TelethonFatalError(
                 f"Сессия {self.account.phone} не авторизована. Переподключите аккаунт."
             )
+        log.info("Telethon connected: %s", self.account.short_label)
         self._set_status(f"подключён ({self.account.short_label})")
         return self
 
@@ -732,6 +750,7 @@ class TelethonChecker:
         if self._client is not None:
             try:
                 await self._client.disconnect()
+                log.info("Telethon disconnected: %s", self.account.short_label)
             finally:
                 self._client = None
 
@@ -861,7 +880,11 @@ class TelethonChecker:
                     wait_s = max(1, int(getattr(exc, "seconds", 5) or 5))
                     # Антифрод сработал — увеличиваем паузу, затем плавно ускоримся на успехах.
                     self._ok_streak = 0
-                    self.delay_s = min(3.0, max(1.0, self.delay_s * 2.0))
+                    self.delay_s = min(3.5, max(1.5, self.delay_s * 2.0))
+                    log.warning(
+                        "@%s Telethon %s wait=%ds (max=%ds), new delay=%.2fs, attempt=%d/3",
+                        username, exc.__class__.__name__, wait_s, self.max_flood_wait, self.delay_s, attempt,
+                    )
                     if wait_s <= self.max_flood_wait and attempt < 3:
                         self._pause_until = time.monotonic() + wait_s
                         ok = await self._sleep_interruptible(
@@ -873,6 +896,11 @@ class TelethonChecker:
                             return None
                         continue
                     self._pause_until = time.monotonic() + min(wait_s, 300)
+                    self.fatal_error = (
+                        f"Telegram API FloodWait {wait_s}с (лимит аккаунта исчерпан — "
+                        "сделайте паузу или смените сессию)"
+                    )
+                    log.error("Telethon fatal FloodWait %ds on @%s", wait_s, username)
                     self._set_status(f"FloodWait {wait_s}с (превышен лимит ожидания)")
                     return ApiCheckResult(
                         Status.RATE_LIMITED,
@@ -887,23 +915,29 @@ class TelethonChecker:
                     errors.UserDeactivatedError,
                 ) as exc:
                     self.fatal_error = f"Сессия Telethon недействительна: {exc.__class__.__name__}"
+                    log.error("Telethon fatal session error on @%s: %s", username, exc.__class__.__name__)
                     self._set_status(self.fatal_error)
                     return ApiCheckResult(Status.ERROR, error=self.fatal_error)
 
                 except errors.RPCError as exc:
+                    log.warning("@%s Telethon RPCError: %s: %s", username, exc.__class__.__name__, exc)
                     return ApiCheckResult(
                         Status.ERROR,
                         error=f"API {exc.__class__.__name__}",
                     )
 
                 except (OSError, ConnectionError, TimeoutError, asyncio.TimeoutError) as exc:
+                    log.warning(
+                        "@%s Telethon transport error (%s), attempt=%d/3: %s",
+                        username, exc.__class__.__name__, attempt, exc,
+                    )
                     if attempt < 3:
-                        self._set_status(f"переподключение API…")
+                        self._set_status("переподключение API…")
                         try:
                             await self._reconnect()
                             continue
-                        except Exception:
-                            pass
+                        except Exception as re_exc:
+                            log.warning("Telethon reconnect failed: %s: %s", re_exc.__class__.__name__, re_exc)
                     return ApiCheckResult(
                         Status.ERROR,
                         error=f"API сеть: {exc.__class__.__name__}",

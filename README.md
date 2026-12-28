@@ -139,18 +139,19 @@ python -m venv .venv
 `config.toml` в корне проекта (при первом запуске создаётся автоматически из `config.example.toml` и не попадает в Git, чтобы не утекали `api_id`, `api_hash` и телефон):
 
 ```toml
-proxy = "http://127.0.0.1:2080"   # "direct" / "none" — без прокси
-fragment_proxy = "direct"         # fragment.com обычно доступен напрямую
-concurrency = 10                   # параллельных запросов к t.me
-fragment_concurrency = 5           # параллельных запросов к fragment.com
+proxy = "direct"                   # "direct" (VPN) или HTTP-прокси через запятую
+fragment_proxy = "direct"          # "direct" или HTTP-прокси через запятую
+concurrency = 20                   # параллельных запросов к t.me (на 1 прокси)
+fragment_concurrency = 4           # параллельных запросов к fragment.com (на 1 прокси)
 timeout = 15.0
-delay_ms = 50                      # джиттер между запросами
+delay_ms = 15                      # джиттер между запросами к t.me
+fragment_delay_ms = 220            # пауза для fragment.com
 retries = 3
 default_len = "5-6"
 check_fragment = true              # проверять блокчейн
 target = 10                        # сколько свободных ников искать по умолчанию
 
-generation_mode = "mixed"          # phonetic | patterns | dictionary | mixed
+generation_mode = "mixed"          # phonetic | patterns | dictionary | mixed | random
 min_score = 50                     # порог скоринга и уведомлений
 words_file = "words.txt"           # словарь для режимов dictionary / mixed
 notify = true                      # писать журнал находок
@@ -163,7 +164,7 @@ api_hash = ""
 sessions_dir = "sessions"          # папка файлов .session
 phone = ""                         # последний использованный номер
 telethon_proxy = "same"            # "same" | "direct" | URL прокси
-telethon_delay_ms = 1200           # пауза между проверками API
+telethon_delay_ms = 1500           # пауза между проверками API
 telethon_max_flood_wait = 60       # авто-ожидание FloodWait (сек)
 ```
 
@@ -213,6 +214,8 @@ tgfree.cmd recheck --all    # перепроверить все FREE занов�
 | `results/beautiful.txt` | находки с баллом и тегами |
 | `results/all.csv` | все проверки: статус, тип, детали, балл, теги, время |
 | `results/results.db` | SQLite: история, дедупликация (повторно не проверяем) |
+| `results/tgfree.log` | скрытый журнал диагностики ошибок, прокси, 429 и Telethon (с ротацией до 5 МБ) |
+| `results/proxy_rates.json` | заученные адаптивные скорости Fragment по каждому прокси/IP (без паролей) |
 
 Выгрузить в свой файл:
 

@@ -18,8 +18,10 @@ from . import beauty
 from .beauty import Filters
 from .checker import Checker, Result, Status, normalize
 from .fragment import CATEGORY_FREE, CATEGORY_MARKET, CATEGORY_OWNED, FragmentChecker, FragmentResult
-from .net import AdaptiveLimiter, ProxyError, make_client, preflight
+from .logger import get_logger, setup_logger
+from .net import AdaptiveLimiter, ProxyError, format_proxy_summary, make_client_pool, preflight, preflight_fragment
 from .notify import Notifier
+from .pacer import AdaptivePacer
 from .scoring import Scorer
 from .storage import Storage
 from .telegram_api import (
@@ -41,13 +43,13 @@ from .ui import (
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = {
-    "proxy": "http://127.0.0.1:2080",
+    "proxy": "direct",
     "fragment_proxy": "direct",
     "concurrency": 20,
-    "fragment_concurrency": 3,
+    "fragment_concurrency": 4,
     "timeout": 15.0,
     "delay_ms": 15,
-    "fragment_delay_ms": 250,
+    "fragment_delay_ms": 220,
     "retries": 3,
     "default_len": "5-6",
     "check_fragment": True,
@@ -64,7 +66,7 @@ DEFAULT_CONFIG = {
     "phone": "",
     "sessions_dir": "sessions",
     "telethon_proxy": "same",
-    "telethon_delay_ms": 350,
+    "telethon_delay_ms": 1500,
     "telethon_max_flood_wait": 60,
 }
 
@@ -98,6 +100,7 @@ def _enable_utf8() -> None:
 _enable_utf8()
 
 console = Console(highlight=False)
+log = get_logger("cli")
 
 
 # --------------------------------------------------------------------------- #
@@ -183,16 +186,20 @@ def _apply_fragment_result(result: Result, frag: FragmentResult, extra_note: str
         result.status = Status.ERROR
         result.error = f"Fragment: {frag.error}"
     elif frag.category == CATEGORY_FREE:
+        result.status = Status.FREE
+        result.error = None
         note = f"Fragment: {frag.status}"
         if extra_note:
             note = f"{note} · {extra_note}"
         result.extra = note
     elif frag.category == CATEGORY_MARKET:
         result.status = Status.MARKET
+        result.error = None
         result.kind = frag.status
         result.title = "на площадке Fragment"
     else:
         result.status = Status.ONCHAIN
+        result.error = None
         result.kind = frag.status
         result.title = "принадлежит в блокчейне Fragment"
 
@@ -287,37 +294,67 @@ async def run_pipeline(
     telethon_delay_ms: int = 1200,
     telethon_max_flood_wait: int = 60,
 ) -> int:
-    client = make_client(args.proxy, args.timeout)
+    tme_pool = None
     try:
+        tme_pool = make_client_pool(args.proxy, args.timeout)
         with console.status("[cyan]Проверяю прокси и доступность t.me…"):
-            await preflight(client)
+            warnings = await preflight(tme_pool)
+        for warn in warnings or ():
+            console.print(f"[yellow]! Прокси пропущен ({warn})[/]")
     except ProxyError as exc:
         console.print(f"[bold red]✗ {exc}[/]")
         console.print(
-            "[yellow]Подсказка: проверьте адрес в config.toml или флаг --proxy. "
-            "Без живого прокси t.me недоступен.[/]"
+            "[yellow]Подсказка: проверьте proxy в config.toml (direct для VPN или список HTTP-прокси через запятую) "
+            "либо флаг --proxy.[/]"
         )
-        await client.aclose()
+        if tme_pool is not None:
+            await tme_pool.aclose()
         return 2
 
-    limiter = AdaptiveLimiter(start=args.concurrency, maximum=args.concurrency * 2)
-    checker = Checker(client=client, limiter=limiter, retries=args.retries, delay=args.delay)
+    fr_pool = None
+    if not args.skip_fragment:
+        try:
+            fr_pool = make_client_pool(args.fragment_proxy, args.timeout, follow_redirects=False)
+            with console.status("[cyan]Проверяю прокси и доступность fragment.com…"):
+                fr_warnings = await preflight_fragment(fr_pool)
+            for warn in fr_warnings or ():
+                console.print(f"[yellow]! Прокси Fragment пропущен ({warn})[/]")
+        except ProxyError as exc:
+            console.print(f"[bold red]✗ {exc}[/]")
+            console.print(
+                "[yellow]Подсказка: проверьте fragment_proxy в config.toml "
+                "(или поставьте \"direct\", если fragment.com доступен напрямую).[/]"
+            )
+            await tme_pool.aclose()
+            if fr_pool is not None:
+                await fr_pool.aclose()
+            return 2
+    else:
+        fr_pool = make_client_pool(args.fragment_proxy, args.timeout, follow_redirects=False)
 
-    fr_client = make_client(args.fragment_proxy, args.timeout, follow_redirects=True)
-    fr_limiter = AdaptiveLimiter(
-        start=args.fragment_concurrency, maximum=max(args.fragment_concurrency, 5)
-    )
-    fragment = FragmentChecker(
-        client=fr_client,
-        limiter=fr_limiter,
-        retries=args.retries,
-        delay=args.fragment_delay,
-        available_is_free=args.fragment_available_is_free,
-    )
+    tme_conc = min(args.concurrency * len(tme_pool), 600)
+    tme_max = min(tme_conc * 2, 1000)
+    worker_count = min(max(tme_max, 24), 600)
+    limiter = AdaptiveLimiter(start=tme_conc, maximum=tme_max)
+    checker = Checker(client=tme_pool, limiter=limiter, retries=args.retries, delay=args.delay)
 
+    # Масштабируем воркеры Fragment под любой размер пула (до ~200+ прокси, безопасно для Windows):
+    # реальную скорость по каждому IP всё равно строго держит AdaptivePacer.
+    per_proxy_fr = max(args.fragment_concurrency, 10) if len(fr_pool) <= 10 else max(args.fragment_concurrency, 5)
+    fr_conc = min(per_proxy_fr * len(fr_pool), 1000)
+    fr_limiter = AdaptiveLimiter(start=fr_conc, maximum=fr_conc)
+    tme_labels = tme_pool.labels()
+    fr_labels = fr_pool.labels() if not args.skip_fragment else []
+    extra_proxy_lines = (min(len(tme_labels), 9) if len(tme_labels) > 12 else (len(tme_labels) if len(tme_labels) > 1 else 0)) + (
+        min(len(fr_labels), 9) if len(fr_labels) > 12 else (len(fr_labels) if len(fr_labels) > 1 else 0)
+    )
     height = console.size.height or 40
-    visible_rows = max(3, min(args.rows, height - 18))
+    visible_rows = max(3, min(args.rows, height - 18 - extra_proxy_lines))
     api_label = account.short_label if account is not None else "выкл"
+    fr_pacer = AdaptivePacer(
+        state_path=ROOT / "results" / "proxy_rates.json",
+        default_rps=3.0,
+    )
     dashboard = Dashboard(
         console,
         total=None,
@@ -328,13 +365,32 @@ async def run_pipeline(
         api_label=api_label,
         use_fragment=not args.skip_fragment,
         max_rows=visible_rows,
+        tme_proxies=tme_labels,
+        frag_proxies=fr_labels,
+        frag_status_fn=(lambda: fr_pacer.proxy_statuses(fr_labels)) if len(fr_labels) > 1 else None,
+        frag_summary_fn=(lambda: fr_pacer.summary(fr_labels)) if not args.skip_fragment else None,
+        tme_status_fn=(lambda: checker.proxy_statuses(tme_labels)) if len(tme_labels) > 1 else None,
     )
+    checker.status_cb = dashboard.set_net_status
+    checker.proxy_cb = dashboard.record_tme_proxy_hit
 
     def _on_fragment_slow(is_slow: bool) -> None:
         dashboard.set_fragment_slow(is_slow)
-        limiter.limit = max(2, args.concurrency // 2) if is_slow else args.concurrency
+        limiter.limit = max(2, tme_conc // 2) if is_slow else tme_conc
 
-    fragment.on_slow_change = _on_fragment_slow
+    fr_pacer.status_cb = dashboard.set_fragment_status
+    fr_pacer.on_slow_change = _on_fragment_slow
+    fragment = FragmentChecker(
+        client=fr_pool,
+        limiter=fr_limiter,
+        retries=args.retries,
+        delay=args.fragment_delay,
+        available_is_free=args.fragment_available_is_free,
+        pacer=fr_pacer,
+        proxy_cb=dashboard.record_frag_proxy_hit,
+    )
+    if not args.skip_fragment:
+        dashboard.set_fragment_status(fr_pacer.summary(fr_labels))
 
     telethon_checker: TelethonChecker | None = None
     if account is not None:
@@ -349,15 +405,22 @@ async def run_pipeline(
                 await telethon_checker.__aenter__()
         except (TelethonFatalError, OSError, TimeoutError, ConnectionError, Exception) as exc:
             console.print(f"[bold red]✗ Не удалось подключиться к Telethon API:[/] {exc}")
-            await client.aclose()
-            await fr_client.aclose()
+            await tme_pool.aclose()
+            await fr_pool.aclose()
             return 2
 
-    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=max(args.concurrency * 8, 32))
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=max(worker_count * 4, 64))
+    frag_worker_count = fr_conc if not args.skip_fragment else (1 if telethon_checker is not None else 0)
+    frag_queue: asyncio.Queue[tuple[str, Result] | None] = asyncio.Queue(
+        maxsize=min(max(fr_conc * 4, 64), 1000)
+    )
     stop = asyncio.Event()
     requeues: Counter[str] = Counter()
+    rate_retry_buffer: deque[str] = deque()
     frag_retries: Counter[str] = Counter()
-    frag_retry_buffer: deque[str] = deque()
+    frag_retry_buffer: deque[tuple[str, Result]] = deque()
+    active_tme_workers = worker_count
+    tme_done_lock = asyncio.Lock()
     emitted = 0
     considered = 0
     saved = 0
@@ -367,6 +430,53 @@ async def run_pipeline(
     def _on_user_stop() -> None:
         nonlocal stopped_by_user
         stopped_by_user = True
+
+    async def _put_queue(item: str | None) -> bool:
+        while not stop.is_set() or item is None:
+            try:
+                queue.put_nowait(item)
+                return True
+            except asyncio.QueueFull:
+                if stop.is_set() and item is not None:
+                    return False
+                await asyncio.sleep(0.02)
+        return False
+
+    async def _put_frag(item: tuple[str, Result] | None) -> bool:
+        while not stop.is_set() or item is None:
+            try:
+                frag_queue.put_nowait(item)
+                return True
+            except asyncio.QueueFull:
+                if stop.is_set() and item is not None:
+                    return False
+                await asyncio.sleep(0.05)
+        return False
+
+    async def _commit_result(result: Result) -> None:
+        nonlocal saved
+        if args.target and result.status is Status.FREE:
+            async with accept_lock:
+                if dashboard.free_count >= args.target:
+                    stop.set()
+                    return
+                storage.save(result)
+                dashboard.add(result)
+                notifier.notify(result)
+                saved += 1
+                if dashboard.free_count >= args.target:
+                    stop.set()
+        else:
+            storage.save(result)
+            dashboard.add(result)
+            notifier.notify(result)
+            saved += 1
+
+        if saved % 50 == 0:
+            storage.commit()
+
+        if telethon_checker is not None and telethon_checker.fatal_error:
+            stop.set()
 
     async def producer() -> None:
         nonlocal emitted, considered
@@ -378,11 +488,6 @@ async def run_pipeline(
         while not stop.is_set():
             if args.target and dashboard.free_count >= args.target:
                 break
-            if frag_retry_buffer and not fragment.slow_mode:
-                retry_name = frag_retry_buffer.popleft()
-                dashboard.set_retry_queued(len(frag_retry_buffer))
-                await queue.put(retry_name)
-                continue
             if args.limit and emitted >= args.limit:
                 break
             try:
@@ -433,90 +538,107 @@ async def run_pipeline(
             skipped = 0
             considered += 1
             emitted += 1
-            await queue.put(name)
-        while frag_retry_buffer and not stop.is_set():
-            if args.target and dashboard.free_count >= args.target:
+            if not await _put_queue(name):
                 break
-            retry_name = frag_retry_buffer.popleft()
-            dashboard.set_retry_queued(len(frag_retry_buffer))
-            await queue.put(retry_name)
-        for _ in range(args.concurrency):
-            await queue.put(None)
+        for _ in range(worker_count):
+            await _put_queue(None)
 
-    async def evaluate(name: str) -> Result | None:
-        score = scorer.score(name)
-        tags = list(score.tags)
-        result = Result(name, Status.ERROR, score=score.value, tags=tags)
-
-        # 4 символа не бывает в Telegram — проверяем только Fragment.
-        if len(name) == 4:
-            if args.skip_fragment:
-                result.status = Status.INVALID
-                result.error = "4 символа: нужен Fragment, а он отключён"
-                return result
-            frag = await _fragment_check(fragment, name, stop_event=stop)
-            if stop.is_set() and frag.error == "остановлено":
-                return None
-            result.status = Status.FREE
-            _apply_fragment_result(result, frag, extra_note="только Fragment")
-            return result
-
+    async def tme_worker() -> None:
+        nonlocal active_tme_workers
         try:
-            tg = await checker.check(name)
-        except Exception as exc:
-            tg = Result(name, Status.ERROR, error=exc.__class__.__name__)
-        result.status = tg.status
-        result.kind = tg.kind
-        result.extra = tg.extra
-        result.title = tg.title
-        result.http_status = tg.http_status
-        result.error = tg.error
+            while True:
+                if not stop.is_set() and rate_retry_buffer:
+                    name = rate_retry_buffer.popleft()
+                else:
+                    name = await queue.get()
+                    if name is None:
+                        if not stop.is_set() and rate_retry_buffer:
+                            name = rate_retry_buffer.popleft()
+                        else:
+                            return
+                if stop.is_set():
+                    continue
 
-        if tg.status is not Status.FREE:
-            return result
+                score = scorer.score(name)
+                result = Result(name, Status.ERROR, score=score.value, tags=list(score.tags))
 
-        if not args.skip_fragment:
-            frag = await _fragment_check(fragment, name, stop_event=stop)
-            if stop.is_set() and frag.error == "остановлено":
-                return None
-            _apply_fragment_result(result, frag)
-            if result.status is not Status.FREE:
-                return result
+                if len(name) == 4:
+                    if args.skip_fragment:
+                        result.status = Status.INVALID
+                        result.error = "4 символа: нужен Fragment, а он отключён"
+                        await _commit_result(result)
+                    else:
+                        result.status = Status.FREE
+                        await _put_frag((name, result))
+                    continue
 
-        # Заключительная проверка через Telegram API (Telethon account.checkUsername)
-        if telethon_checker is not None:
-            api_res = await telethon_checker.check(name, stop_event=stop)
-            if api_res is None:
-                return None
-            _apply_api_result(result, api_res)
+                try:
+                    tg = await checker.check(name)
+                except Exception as exc:
+                    log.exception("unexpected error in checker.check(@%s)", name)
+                    tg = Result(name, Status.ERROR, error=exc.__class__.__name__)
+                result.status = tg.status
+                result.kind = tg.kind
+                result.extra = tg.extra
+                result.title = tg.title
+                result.http_status = tg.http_status
+                result.error = tg.error
 
-        return result
+                if tg.status is Status.RATE_LIMITED and requeues[name] < 3:
+                    requeues[name] += 1
+                    log.debug("@%s t.me rate-limited, queued retry %d/3", name, requeues[name])
+                    rate_retry_buffer.append(name)
+                    continue
 
-    async def worker() -> None:
-        nonlocal saved
+                if tg.status is Status.FREE and frag_worker_count > 0:
+                    await _put_frag((name, result))
+                    continue
+
+                if result.status in (Status.ERROR, Status.RATE_LIMITED):
+                    log.warning("@%s saved final %s: %s", name, result.status.value, result.error or result.extra)
+                await _commit_result(result)
+        finally:
+            async with tme_done_lock:
+                active_tme_workers -= 1
+                if active_tme_workers == 0:
+                    for _ in range(frag_worker_count):
+                        await _put_frag(None)
+
+    async def frag_worker() -> None:
         while True:
             if not stop.is_set() and frag_retry_buffer and not fragment.slow_mode:
-                name = frag_retry_buffer.popleft()
+                name, result = frag_retry_buffer.popleft()
                 dashboard.set_retry_queued(len(frag_retry_buffer))
             else:
-                name = await queue.get()
-                if name is None:
+                item = await frag_queue.get()
+                if item is None:
                     if not stop.is_set() and frag_retry_buffer:
-                        name = frag_retry_buffer.popleft()
+                        name, result = frag_retry_buffer.popleft()
                         dashboard.set_retry_queued(len(frag_retry_buffer))
                     else:
                         return
+                else:
+                    name, result = item
             if stop.is_set():
                 continue
 
-            result = await evaluate(name)
-            if result is None:
-                continue
+            if len(name) == 4:
+                frag = await _fragment_check(fragment, name, stop_event=stop)
+                if stop.is_set() and frag.error == "остановлено":
+                    continue
+                _apply_fragment_result(result, frag, extra_note="только Fragment")
+            else:
+                if not args.skip_fragment:
+                    frag = await _fragment_check(fragment, name, stop_event=stop)
+                    if stop.is_set() and frag.error == "остановлено":
+                        continue
+                    _apply_fragment_result(result, frag)
 
-            if result.status is Status.RATE_LIMITED and requeues[name] < 3:
-                requeues[name] += 1
-                await queue.put(name)
-                continue
+                if result.status is Status.FREE and telethon_checker is not None:
+                    api_res = await telethon_checker.check(name, stop_event=stop)
+                    if api_res is None:
+                        continue
+                    _apply_api_result(result, api_res)
 
             if (
                 result.status is Status.ERROR
@@ -524,36 +646,43 @@ async def run_pipeline(
                 and frag_retries[name] < 3
             ):
                 frag_retries[name] += 1
-                frag_retry_buffer.append(name)
+                log.debug("@%s fragment error (%s), queued retry %d/3", name, result.error, frag_retries[name])
+                frag_retry_buffer.append((name, result))
                 dashboard.record_retry_queued(result, len(frag_retry_buffer))
                 continue
 
-            if args.target and result.status is Status.FREE:
-                async with accept_lock:
-                    if dashboard.free_count >= args.target:
-                        stop.set()
-                        continue
-                    storage.save(result)
-                    dashboard.add(result)
-                    notifier.notify(result)
-                    saved += 1
-                    if dashboard.free_count >= args.target:
-                        stop.set()
-            else:
-                storage.save(result)
-                dashboard.add(result)
-                notifier.notify(result)
-                saved += 1
+            if result.status is Status.RATE_LIMITED and requeues[name] < 3 and not (
+                telethon_checker is not None and telethon_checker.fatal_error
+            ):
+                requeues[name] += 1
+                log.debug("@%s api rate-limited, queued retry %d/3", name, requeues[name])
+                frag_retry_buffer.append((name, result))
+                continue
 
-            if saved % 50 == 0:
-                storage.commit()
-
-            if telethon_checker is not None and telethon_checker.fatal_error:
-                stop.set()
+            if result.status in (Status.ERROR, Status.RATE_LIMITED):
+                log.warning("@%s saved final %s: %s", name, result.status.value, result.error or result.extra)
+            await _commit_result(result)
 
     tasks = [asyncio.create_task(producer())]
-    tasks += [asyncio.create_task(worker()) for _ in range(args.concurrency)]
+    tasks += [asyncio.create_task(tme_worker()) for _ in range(worker_count)]
+    tasks += [asyncio.create_task(frag_worker()) for _ in range(frag_worker_count)]
     key_task = asyncio.create_task(_watch_stop_key(stop, on_stop=_on_user_stop))
+
+    log.info(
+        "search start: mode=%s lengths=%s target=%s min_score=%s tme_proxy=%s (%d) "
+        "frag_proxy=%s (%d) tme_conc=%d fr_conc=%d api=%s",
+        args.mode,
+        args.filters.lengths,
+        args.target,
+        args.min_score,
+        format_proxy_summary(args.proxy),
+        len(tme_pool),
+        format_proxy_summary(args.fragment_proxy),
+        len(fr_pool),
+        tme_conc,
+        fr_conc,
+        api_label,
+    )
 
     try:
         with Live(dashboard, console=console, refresh_per_second=8, transient=False):
@@ -575,8 +704,22 @@ async def run_pipeline(
             await telethon_checker.__aexit__(None, None, None)
 
     storage.commit()
-    await client.aclose()
-    await fr_client.aclose()
+    fr_pacer.save(force=True)
+    await tme_pool.aclose()
+    await fr_pool.aclose()
+
+    log.info(
+        "search end: checked=%d free=%d reserved=%d taken=%d onchain=%d market=%d errors=%d user_stop=%s fatal_api=%s",
+        dashboard.done,
+        dashboard.counts.get(Status.FREE, 0),
+        dashboard.counts.get(Status.RESERVED, 0),
+        dashboard.counts.get(Status.TAKEN, 0),
+        dashboard.counts.get(Status.ONCHAIN, 0),
+        dashboard.counts.get(Status.MARKET, 0),
+        dashboard.counts.get(Status.ERROR, 0) + dashboard.counts.get(Status.RATE_LIMITED, 0),
+        stopped_by_user,
+        telethon_checker.fatal_error if telethon_checker else None,
+    )
 
     if stopped_by_user:
         console.print("\n[yellow]Поиск остановлен пользователем. Найденное сохранено.[/]")
@@ -596,6 +739,7 @@ async def _fragment_check(
     try:
         return await fragment.check(name, stop_event=stop_event)
     except Exception as exc:
+        log.exception("unexpected error in fragment.check(@%s)", name)
         return FragmentResult(name, error=exc.__class__.__name__)
 
 
@@ -621,19 +765,19 @@ async def run_recheck(
         )
         return 0
 
-    fr_client = None
+    fr_pool = None
     fragment = None
     if args.with_fragment:
-        fr_client = make_client(args.fragment_proxy, args.timeout, follow_redirects=True)
-        fr_limiter = AdaptiveLimiter(
-            start=args.fragment_concurrency, maximum=args.fragment_concurrency * 2
-        )
+        fr_pool = make_client_pool(args.fragment_proxy, args.timeout, follow_redirects=False)
+        fr_conc = min(args.fragment_concurrency * len(fr_pool), 200)
+        fr_limiter = AdaptiveLimiter(start=fr_conc, maximum=fr_conc)
         fragment = FragmentChecker(
-            client=fr_client,
+            client=fr_pool,
             limiter=fr_limiter,
             retries=args.retries,
-            delay=args.delay,
+            delay=args.fragment_delay,
             available_is_free=args.fragment_available_is_free,
+            pacer=AdaptivePacer(state_path=ROOT / "results" / "proxy_rates.json", default_rps=3.0),
         )
 
     dashboard = RecheckDashboard(console, total=len(items), api_label=account.short_label)
@@ -656,11 +800,12 @@ async def run_recheck(
             await telethon_checker.__aenter__()
     except (TelethonFatalError, OSError, TimeoutError, ConnectionError, Exception) as exc:
         console.print(f"[bold red]✗ Не удалось подключиться к Telethon API:[/] {exc}")
-        if fr_client is not None:
-            await fr_client.aclose()
+        if fr_pool is not None:
+            await fr_pool.aclose()
         return 2
 
     key_task = asyncio.create_task(_watch_stop_key(stop, on_stop=_on_recheck_stop))
+    log.info("recheck start: items=%d with_fragment=%s api=%s", len(items), args.with_fragment, account.short_label)
     try:
         with Live(dashboard, console=console, refresh_per_second=6, transient=False):
             for idx, item in enumerate(items, start=1):
@@ -702,9 +847,21 @@ async def run_recheck(
         key_task.cancel()
         await asyncio.gather(key_task, return_exceptions=True)
         await telethon_checker.__aexit__(None, None, None)
-        if fr_client is not None:
-            await fr_client.aclose()
+        if fragment is not None:
+            fragment.pacer.save(force=True)
+        if fr_pool is not None:
+            await fr_pool.aclose()
         total_free_left = storage.sync_output_files()
+        log.info(
+            "recheck end: checked=%d free=%d reserved=%d taken=%d market=%d errors=%d left=%d",
+            dashboard.checked,
+            dashboard.counts.get(Status.FREE, 0),
+            dashboard.counts.get(Status.RESERVED, 0),
+            dashboard.counts.get(Status.TAKEN, 0),
+            dashboard.counts.get(Status.MARKET, 0),
+            dashboard.counts.get(Status.ERROR, 0) + dashboard.counts.get(Status.RATE_LIMITED, 0),
+            total_free_left,
+        )
 
     if recheck_user_stop:
         console.print("\n[yellow]Перепроверка прервана пользователем. Проверенные записи сохранены.[/]")
@@ -725,26 +882,32 @@ async def run_check_manual(
     telethon_delay_ms: int,
     telethon_max_flood_wait: int,
 ) -> int:
-    client = make_client(args.proxy, args.timeout)
+    tme_pool = None
     try:
+        tme_pool = make_client_pool(args.proxy, args.timeout)
         with console.status("[cyan]Проверяю прокси и доступность t.me…"):
-            await preflight(client)
+            warnings = await preflight(tme_pool)
+        for warn in warnings or ():
+            console.print(f"[yellow]! Прокси пропущен ({warn})[/]")
     except ProxyError as exc:
         console.print(f"[bold red]✗ {exc}[/]")
-        await client.aclose()
+        if tme_pool is not None:
+            await tme_pool.aclose()
         return 2
 
-    limiter = AdaptiveLimiter(start=min(args.concurrency, len(usernames) or 1))
-    checker = Checker(client=client, limiter=limiter, retries=args.retries, delay=args.delay)
+    limiter = AdaptiveLimiter(start=min(args.concurrency * len(tme_pool), len(usernames) or 1))
+    checker = Checker(client=tme_pool, limiter=limiter, retries=args.retries, delay=args.delay)
 
-    fr_client = make_client(args.fragment_proxy, args.timeout, follow_redirects=True)
-    fr_limiter = AdaptiveLimiter(start=args.fragment_concurrency)
+    fr_pool = make_client_pool(args.fragment_proxy, args.timeout, follow_redirects=False)
+    fr_conc = min(args.fragment_concurrency * len(fr_pool), 200)
+    fr_limiter = AdaptiveLimiter(start=fr_conc, maximum=fr_conc)
     fragment = FragmentChecker(
-        client=fr_client,
+        client=fr_pool,
         limiter=fr_limiter,
         retries=args.retries,
-        delay=args.delay,
+        delay=args.fragment_delay,
         available_is_free=args.fragment_available_is_free,
+        pacer=AdaptivePacer(state_path=ROOT / "results" / "proxy_rates.json", default_rps=3.0),
     )
 
     telethon_checker: TelethonChecker | None = None
@@ -759,8 +922,8 @@ async def run_check_manual(
                 await telethon_checker.__aenter__()
         except Exception as exc:
             console.print(f"[bold red]✗ Не удалось подключиться к Telethon API:[/] {exc}")
-            await client.aclose()
-            await fr_client.aclose()
+            await tme_pool.aclose()
+            await fr_pool.aclose()
             return 2
 
     results: list[Result] = []
@@ -808,8 +971,9 @@ async def run_check_manual(
     finally:
         if telethon_checker is not None:
             await telethon_checker.__aexit__(None, None, None)
-        await client.aclose()
-        await fr_client.aclose()
+        fragment.pacer.save(force=True)
+        await tme_pool.aclose()
+        await fr_pool.aclose()
         storage.sync_output_files()
 
     console.print()
@@ -1177,14 +1341,14 @@ def apply_config(args, config: dict) -> None:
         args.fragment_proxy = None
     args.concurrency = args.concurrency or int(config["concurrency"])
     args.fragment_concurrency = (
-        args.fragment_concurrency or int(config.get("fragment_concurrency", 5))
+        args.fragment_concurrency or int(config.get("fragment_concurrency", 4))
     )
     args.timeout = args.timeout or float(config["timeout"])
     args.delay = args.delay if args.delay is not None else float(config["delay_ms"]) / 1000.0
     args.fragment_delay = (
         args.fragment_delay
         if args.fragment_delay is not None
-        else float(config.get("fragment_delay_ms", 250)) / 1000.0
+        else float(config.get("fragment_delay_ms", 220)) / 1000.0
     )
     args.retries = args.retries or int(config["retries"])
     args.fragment_available_is_free = bool(config.get("fragment_available_is_free", False))
@@ -1212,6 +1376,7 @@ def main(
     storage: Storage | None = None,
     account: ConnectedAccount | None = None,
 ) -> int:
+    setup_logger(ROOT / "results" / "tgfree.log")
     config = config if config is not None else load_config()
     parser = parser if parser is not None else build_parser(config)
 

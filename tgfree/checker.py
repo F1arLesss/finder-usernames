@@ -11,12 +11,17 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+import time
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Callable
 
 import httpx
 
-from .net import AdaptiveLimiter, USER_AGENTS
+from .logger import get_logger
+from .net import AdaptiveLimiter, ClientPool, TRANSIENT_ERRORS, USER_AGENTS
+
+log = get_logger("tme")
 
 # Telegram: 5..32 символа, начинается с латинской буквы, дальше буквы/цифры/подчёркивания.
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_]{4,31}$")
@@ -99,11 +104,47 @@ def _classify_kind(html: str) -> str | None:
 
 @dataclass
 class Checker:
-    client: httpx.AsyncClient
+    client: httpx.AsyncClient | ClientPool
     limiter: AdaptiveLimiter
     retries: int = 3
     delay: float = 0.0
+    status_cb: Callable[[str | None], None] | None = None
+    proxy_cb: Callable[[str], None] | None = None
     _counter: int = 0
+    _cooldowns: dict[str, float] = field(default_factory=dict)
+
+    def _is_ready(self, label: str) -> bool:
+        return self._cooldowns.get(label, 0.0) <= time.monotonic()
+
+    def _earliest_ready(self, label: str) -> float:
+        return self._cooldowns.get(label, 0.0)
+
+    def _all_cooling_down(self) -> bool:
+        if not isinstance(self.client, ClientPool):
+            return not self._is_ready("client")
+        now = time.monotonic()
+        return all(self._cooldowns.get(lbl, 0.0) > now for lbl in self.client.labels())
+
+    def proxy_statuses(self, labels: list[str] | None = None) -> list[tuple[str, str, bool]]:
+        """Возвращает живой статус каждого t.me-прокси: (метка, текст, предупреждение)."""
+        target = labels if labels else (self.client.labels() if isinstance(self.client, ClientPool) else ["client"])
+        now = time.monotonic()
+        out: list[tuple[str, str, bool]] = []
+        for lbl in target:
+            rem = self._cooldowns.get(lbl, 0.0) - now
+            if rem > 0.2:
+                out.append((lbl, f"кулдаун {int(rem + 0.99)}с (429/5xx)", True))
+            else:
+                out.append((lbl, f"активен (до {self.limiter.limit} потоков пула)", False))
+        return out
+
+    def _next_client(self) -> tuple[str, httpx.AsyncClient]:
+        if isinstance(self.client, ClientPool):
+            return self.client.pick_ready(self._is_ready, self._earliest_ready)
+        return "client", self.client
+
+    def _pool_size(self) -> int:
+        return len(self.client) if isinstance(self.client, ClientPool) else 1
 
     async def check(self, username: str) -> Result:
         if not is_valid_username(username):
@@ -111,29 +152,71 @@ class Checker:
 
         for attempt in range(1, self.retries + 1):
             await self.limiter.acquire()
+            proxy_label = "client"
+            t0 = time.monotonic()
             try:
                 if self.delay:
                     await asyncio.sleep(random.uniform(0, self.delay))
-                resp = await self.client.get(f"https://t.me/{username}")
-                return await self._interpret(username, resp)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                proxy_label, http_client = self._next_client()
+                resp = await http_client.get(f"https://t.me/{username}")
+                dt = int((time.monotonic() - t0) * 1000)
+                if resp.status_code == 429 and self._pool_size() > 1 and attempt < self.retries:
+                    retry_after = float(resp.headers.get("retry-after", "5") or 5)
+                    pause = min(max(retry_after, 2.0), 120.0)
+                    self._cooldowns[proxy_label] = time.monotonic() + pause
+                    log.warning(
+                        "@%s HTTP 429 via %s (%dms), attempt %d/%d -> proxy cooldown %.1fs, switching proxy",
+                        username, proxy_label, dt, attempt, self.retries, pause,
+                    )
+                    if self._all_cooling_down():
+                        await self.limiter.penalize(pause)
+                    continue
+                res = await self._interpret(username, resp, proxy_label=proxy_label, elapsed_ms=dt)
+                if self.proxy_cb is not None and res.status not in (Status.ERROR, Status.RATE_LIMITED):
+                    self.proxy_cb(proxy_label)
+                return res
+            except TRANSIENT_ERRORS as exc:
+                dt = int((time.monotonic() - t0) * 1000)
+                log.warning(
+                    "@%s %s via %s (%dms), attempt %d/%d: %s",
+                    username, exc.__class__.__name__, proxy_label, dt, attempt, self.retries, exc,
+                )
                 if attempt == self.retries:
                     return Result(username, Status.ERROR, error=exc.__class__.__name__)
-                await asyncio.sleep(min(2 ** attempt, 10) * (0.5 + random.random()))
+                if self._pool_size() == 1:
+                    await asyncio.sleep(min(2 ** attempt, 10) * (0.5 + random.random()))
             finally:
                 await self.limiter.release()
         return Result(username, Status.ERROR, error="retries exhausted")
 
-    async def _interpret(self, username: str, resp: httpx.Response) -> Result:
+    async def _interpret(
+        self,
+        username: str,
+        resp: httpx.Response,
+        proxy_label: str = "client",
+        elapsed_ms: int = 0,
+    ) -> Result:
         code = resp.status_code
 
         if code == 429:
             retry_after = float(resp.headers.get("retry-after", "5") or 5)
-            await self.limiter.penalize(min(max(retry_after, 2.0), 120.0))
+            pause = min(max(retry_after, 2.0), 120.0)
+            log.warning(
+                "@%s HTTP 429 via %s (%dms), retry-after=%s, pause=%.1fs",
+                username, proxy_label, elapsed_ms, resp.headers.get("retry-after"), pause,
+            )
+            if self.status_cb is not None:
+                self.status_cb(f"t.me: лимит 429 на {proxy_label} (пауза {int(pause)}с)")
+            self._cooldowns[proxy_label] = time.monotonic() + pause
+            if self._pool_size() == 1 or self._all_cooling_down():
+                await self.limiter.penalize(pause)
             return Result(username, Status.RATE_LIMITED, http_status=code)
 
         if code >= 500:
-            await self.limiter.penalize(2.0)
+            log.warning("@%s HTTP %d via %s (%dms)", username, code, proxy_label, elapsed_ms)
+            self._cooldowns[proxy_label] = time.monotonic() + 2.0
+            if self._pool_size() == 1 or self._all_cooling_down():
+                await self.limiter.penalize(2.0)
             return Result(username, Status.ERROR, http_status=code, error=f"HTTP {code}")
 
         if code in (302, 301):
@@ -141,6 +224,7 @@ class Checker:
             return Result(username, Status.FREE, http_status=code)
 
         if code != 200:
+            log.warning("@%s unexpected HTTP %d via %s (%dms)", username, code, proxy_label, elapsed_ms)
             return Result(username, Status.ERROR, http_status=code, error=f"HTTP {code}")
 
         html = resp.text
@@ -153,6 +237,8 @@ class Checker:
             if extra and extra.startswith("@"):
                 extra = None  # у ботов вместо счётчика дублируется сам ник
             kind = _classify_kind(html)
+            if self.status_cb is not None:
+                self.status_cb(None)
             await self.limiter.reward()
             return Result(
                 username,
@@ -164,6 +250,8 @@ class Checker:
             )
 
         if og_title.startswith(_CONTACT_MARK) or _RE_PAGE_ICON.search(html):
+            if self.status_cb is not None:
+                self.status_cb(None)
             await self.limiter.reward()
             return Result(username, Status.FREE, http_status=code)
 
@@ -171,4 +259,5 @@ class Checker:
             return Result(username, Status.INVALID, http_status=code, error="страница-лендинг Telegram")
 
         # Не смогли распознать — это НЕ «свободен». Ошибку нельзя путать с успехом.
+        log.warning("@%s unknown t.me markup via %s (og=%r)", username, proxy_label, og_title[:80])
         return Result(username, Status.ERROR, http_status=code, error="неизвестная разметка")

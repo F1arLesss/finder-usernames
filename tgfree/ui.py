@@ -141,6 +141,11 @@ class Dashboard:
         api_label: str = "выкл",
         use_fragment: bool = True,
         max_rows: int = 12,
+        tme_proxies: list[str] | None = None,
+        frag_proxies: list[str] | None = None,
+        frag_status_fn: object | None = None,
+        frag_summary_fn: object | None = None,
+        tme_status_fn: object | None = None,
     ) -> None:
         self.console = console
         self.total = total
@@ -158,17 +163,68 @@ class Dashboard:
         self.checked = 0
         self._recent_times: deque[float] = deque()
         self._rate_window = 5.0
+        self._tme_labels: list[str] = list(tme_proxies or [])
+        self._frag_labels: list[str] = list(frag_proxies or [])
+        self._tme_hits: dict[str, deque[float]] = {lbl: deque() for lbl in self._tme_labels}
+        self._frag_hits: dict[str, deque[float]] = {lbl: deque() for lbl in self._frag_labels}
+        self._frag_status_fn = frag_status_fn
+        self._frag_summary_fn = frag_summary_fn
+        self._tme_status_fn = tme_status_fn
         self.api_calls = 0
         self.api_status = "ожидание кандидатов…" if api_label != "выкл" else "отключён"
+        self.net_status: str | None = None
         self.fragment_slow = False
+        self.fragment_status: str | None = None
         self.retry_queued = 0
+        self._error_users: set[str] = set()
+        self._wave_users: set[str] = set()
 
     # ------------------------- учёт ------------------------- #
     def set_api_status(self, message: str) -> None:
         self.api_status = message
 
+    def set_net_status(self, message: str | None) -> None:
+        self.net_status = message
+        if message is None and not self.fragment_slow:
+            self._wave_users.clear()
+
     def set_fragment_slow(self, is_slow: bool) -> None:
         self.fragment_slow = is_slow
+        if not is_slow and not self.net_status:
+            self._wave_users.clear()
+
+    def set_fragment_status(self, message: str | None) -> None:
+        self.fragment_status = message
+
+    def record_tme_proxy_hit(self, label: str) -> None:
+        now = time.monotonic()
+        dq = self._tme_hits.setdefault(label, deque())
+        dq.append(now)
+        self._prune_times(dq, now)
+
+    def record_frag_proxy_hit(self, label: str) -> None:
+        now = time.monotonic()
+        dq = self._frag_hits.setdefault(label, deque())
+        dq.append(now)
+        self._prune_times(dq, now)
+
+    def _prune_times(self, dq: deque[float], now: float) -> None:
+        cutoff = now - self._rate_window
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+
+    def _calc_rate(self, dq: deque[float], now: float) -> float:
+        self._prune_times(dq, now)
+        window = min(self._rate_window, max(now - self.started, 0.2))
+        return len(dq) / window
+
+    def proxy_rate(self, stage: str, label: str) -> float:
+        now = time.monotonic()
+        store = self._tme_hits if stage == "tme" else self._frag_hits
+        dq = store.get(label)
+        if dq is None:
+            return 0.0
+        return self._calc_rate(dq, now)
 
     def set_retry_queued(self, count: int) -> None:
         self.retry_queued = max(0, count)
@@ -176,6 +232,8 @@ class Dashboard:
     def record_retry_queued(self, result: Result, queue_len: int) -> None:
         """Показывает временную ошибку в ленте и счётчике повторов без сохранения в итоговую статистику."""
         self.retry_queued = max(0, queue_len)
+        self._error_users.add(result.username)
+        self._wave_users.add(result.username)
         self.recent_feed.appendleft(result)
 
     def add(self, result: Result) -> None:
@@ -186,6 +244,11 @@ class Dashboard:
             self._recent_times.popleft()
         self.counts[result.status] += 1
         self.checked += 1
+        if result.status in (Status.ERROR, Status.RATE_LIMITED):
+            self._error_users.add(result.username)
+            self._wave_users.add(result.username)
+        elif not self.fragment_slow and not self.net_status:
+            self._wave_users.clear()
         if result.api_checked:
             self.api_calls += 1
         self.recent_feed.appendleft(result)
@@ -203,12 +266,7 @@ class Dashboard:
 
     @property
     def rate(self) -> float:
-        now = time.monotonic()
-        cutoff = now - self._rate_window
-        while self._recent_times and self._recent_times[0] < cutoff:
-            self._recent_times.popleft()
-        window = min(self._rate_window, max(now - self.started, 0.2))
-        return len(self._recent_times) / window
+        return self._calc_rate(self._recent_times, time.monotonic())
 
     # ------------------------- рендер ------------------------ #
     def _top_grid(self) -> Table:
@@ -263,6 +321,83 @@ class Dashboard:
         grid.add_row(left2, right2)
         return grid
 
+    def _proxy_rates_block(self) -> Table | None:
+        show_tme = len(self._tme_labels) > 1
+        show_frag = self.use_fragment and len(self._frag_labels) > 1
+        if not show_tme and not show_frag:
+            return None
+
+        now = time.monotonic()
+        tbl = Table.grid(expand=True, padding=(0, 2))
+        tbl.add_column(style="grey62", no_wrap=True)
+        tbl.add_column(justify="right", width=7, no_wrap=True)
+        tbl.add_column(ratio=1, overflow="ellipsis", no_wrap=True)
+
+        def _render_pool(
+            tag: str,
+            tag_style: str,
+            labels: list[str],
+            hits: dict[str, deque[float]],
+            status_map: dict[str, tuple[str, bool]],
+        ) -> None:
+            entries = []
+            for lbl in labels:
+                r = self._calc_rate(hits.setdefault(lbl, deque()), now)
+                detail, is_warn = status_map.get(lbl, ("", False))
+                entries.append((lbl, r, detail, is_warn))
+
+            # Для больших пулов (> 12 прокси) не ломаем высоту терминала:
+            # показываем предупреждения + самые быстрые + одну сводную строку.
+            if len(entries) <= 12:
+                shown = entries
+                hidden = 0
+            else:
+                entries_sorted = sorted(entries, key=lambda e: (not e[3], -e[1]))
+                shown = entries_sorted[:8]
+                hidden = len(entries) - len(shown)
+
+            for lbl, r, detail, is_warn in shown:
+                lbl_text = Text()
+                lbl_text.append(f"  {tag}", style=tag_style)
+                lbl_text.append(" · ", style="grey42")
+                lbl_text.append(lbl, style="grey70")
+                tbl.add_row(
+                    lbl_text,
+                    Text(f"{r:.1f}/с", style="green" if r > 0 else "grey50"),
+                    Text(detail, style="bold yellow" if is_warn else "grey62"),
+                )
+
+            if hidden > 0:
+                warn_cnt = sum(1 for e in entries if e[3])
+                active_cnt = len(entries) - warn_cnt
+                total_rps = sum(e[1] for e in entries)
+                sum_text = Text()
+                sum_text.append(f"  {tag}", style=tag_style)
+                sum_text.append(f" · … и ещё {hidden} прокси", style="grey50")
+                tbl.add_row(
+                    sum_text,
+                    Text(f"{total_rps:.1f}/с", style="green" if total_rps > 0 else "grey50"),
+                    Text(
+                        f"активны: {active_cnt}, пауза/ошибка: {warn_cnt}",
+                        style="bold yellow" if warn_cnt else "grey62",
+                    ),
+                )
+
+        if show_tme:
+            tme_map: dict[str, tuple[str, bool]] = {}
+            if callable(self._tme_status_fn):
+                for lbl, detail, is_warn in self._tme_status_fn():
+                    tme_map[lbl] = (detail, is_warn)
+            _render_pool("t.me", "cyan", self._tme_labels, self._tme_hits, tme_map)
+
+        if show_frag:
+            status_map: dict[str, tuple[str, bool]] = {}
+            if callable(self._frag_status_fn):
+                for lbl, detail, is_warn in self._frag_status_fn():
+                    status_map[lbl] = (detail, is_warn)
+            _render_pool("Fragment", "magenta", self._frag_labels, self._frag_hits, status_map)
+        return tbl
+
     def _funnel_block(self) -> Group:
         grid = Table.grid(expand=True, padding=(0, 2))
         grid.add_column(ratio=1)
@@ -274,7 +409,8 @@ class Dashboard:
         taken_c = self.counts.get(Status.TAKEN, 0)
         onchain_c = self.counts.get(Status.ONCHAIN, 0)
         market_c = self.counts.get(Status.MARKET, 0)
-        err_c = self.counts.get(Status.ERROR, 0) + self.counts.get(Status.RATE_LIMITED, 0)
+        err_wave = len(self._wave_users)
+        err_total = len(self._error_users)
 
         def pill(icon: str, label: str, val: int, style: str) -> Text:
             t = Text()
@@ -282,6 +418,13 @@ class Dashboard:
             t.append(f"{label}: ", style="grey70")
             t.append(fmt_num(val), style=style if val else "grey50")
             return t
+
+        err_pill = Text()
+        err_pill.append("! ", style="yellow")
+        err_pill.append("Ошибки: ", style="grey70")
+        err_pill.append(fmt_num(err_wave), style="bold yellow" if err_wave else "grey50")
+        err_pill.append("/", style="grey50")
+        err_pill.append(fmt_num(err_total), style="yellow" if err_total else "grey50")
 
         grid.add_row(
             pill("✓", "Свободны", free_c, "bold bright_green"),
@@ -291,7 +434,7 @@ class Dashboard:
         grid.add_row(
             pill("◆", "Блокчейн TON", onchain_c, "magenta"),
             pill("◇", "На продаже", market_c, "cyan"),
-            pill("!", "Ошибки / лимит", err_c, "yellow"),
+            err_pill,
         )
 
         api_line = Text()
@@ -301,14 +444,28 @@ class Dashboard:
         if self.api_calls:
             api_line.append(f"   (проверено через API: {fmt_num(self.api_calls)})", style="grey50")
 
-        if self.fragment_slow or self.retry_queued:
-            msg = "Fragment: замедление до 1/с (ошибка — ждём восстановления)"
+        extra_lines: list[Text] = [api_line]
+        if self.net_status:
+            extra_lines.append(Text(self.net_status, style="bold yellow"))
+        live_frag_summary = self._frag_summary_fn() if callable(self._frag_summary_fn) else self.fragment_status
+        if self.fragment_slow or self.retry_queued or live_frag_summary:
+            detail = live_frag_summary or "замедление (ошибка — ждём восстановления)"
+            frag_line = Text()
+            frag_line.append("Fragment: ", style="grey62")
+            frag_style = (
+                "bold yellow"
+                if (self.fragment_slow or self.retry_queued or "кулдаун" in detail or "проба" in detail)
+                else "cyan"
+            )
+            frag_line.append(detail, style=frag_style)
             if self.retry_queued:
-                msg += f" · в очереди на повтор: {self.retry_queued}"
-            frag_line = Text(msg, style="bold yellow")
-            return Group(grid, api_line, frag_line)
+                frag_line.append(f" · в очереди на повтор: {self.retry_queued}", style="bold yellow")
+            extra_lines.append(frag_line)
 
-        return Group(grid, api_line)
+        proxy_tbl = self._proxy_rates_block()
+        if proxy_tbl is not None:
+            return Group(grid, *extra_lines, proxy_tbl)
+        return Group(grid, *extra_lines)
 
     def _table(self) -> Table:
         wide = (self.console.size.width or 100) >= 92

@@ -11,6 +11,7 @@ from rich.text import Text
 
 from .checker import Status
 from .cli import console
+from .net import format_proxy_summary
 from .ui import ICON, LABEL, STYLE, fmt_num, score_text
 
 MODE_CHOICES = {
@@ -80,8 +81,7 @@ def show_menu(storage=None, account=None, config: dict | None = None) -> str:
         )
 
     if config is not None:
-        proxy_val = str(config.get("proxy") or "direct")
-        proxy_lbl = "напрямую (direct)" if proxy_val.lower() in ("", "direct", "none", "off") else proxy_val
+        proxy_lbl = format_proxy_summary(config.get("proxy"))
         status_grid.add_row("Прокси t.me:", Text(proxy_lbl, style="cyan"))
 
     unverified_free = 0
